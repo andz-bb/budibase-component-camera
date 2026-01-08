@@ -1,23 +1,20 @@
 name: Release
 
-# Fix for broken build: https://github.com/softprops/action-gh-release/issues/236
-permissions:
-  contents: write
-
 on:
   push:
     branches:
       - master
-      - main
 
 jobs:
   build:
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
     steps:
       - uses: actions/checkout@v3
       - uses: actions/setup-node@v1
         with:
-          node-version: 16
+          node-version: 18
       - name: Make the production plugin bundle
         run: |
           release_version=$(cat package.json | jq -r '.version')
