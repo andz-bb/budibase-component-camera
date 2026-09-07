@@ -6,12 +6,12 @@
   "schema": {
     "name": "camera",
     "friendlyName": "Camera",
-    "description": "Take pictures in Budibase 📸",
+    "description": "Capture, review, and attach photos to your form.",
     "icon": "Camera",
     "settings": [
       {
         "type": "field/attachment",
-        "label": "Field",
+        "label": "Attachment field",
         "key": "field",
         "required": true
       },
@@ -19,6 +19,47 @@
         "type": "text",
         "key": "label",
         "label": "Label"
+      },
+      {
+        "type": "select",
+        "label": "Columns",
+        "key": "span",
+        "defaultValue": 6,
+        "hidden": true,
+        "showInBar": true,
+        "barStyle": "buttons",
+        "options": [
+          {
+            "label": "1 column",
+            "value": 6,
+            "barIcon": "number-square-one",
+            "barTitle": "1 column"
+          },
+          {
+            "label": "2 columns",
+            "value": 3,
+            "barIcon": "number-square-two",
+            "barTitle": "2 columns"
+          },
+          {
+            "label": "3 columns",
+            "value": 2,
+            "barIcon": "number-square-three",
+            "barTitle": "3 columns"
+          }
+        ]
+      },
+      {
+        "type": "boolean",
+        "key": "compact",
+        "label": "Compact layout",
+        "defaultValue": false
+      },
+      {
+        "type": "text",
+        "key": "previewHeight",
+        "label": "Preview height (px)",
+        "defaultValue": "360"
       }
     ]
   }
