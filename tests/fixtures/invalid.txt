@@ -1,0 +1,1 @@
+This text fixture must be rejected by the image picker validation.
