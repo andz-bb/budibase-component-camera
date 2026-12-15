@@ -25,7 +25,18 @@ Verified on 7 September 2026 in a real local Budibase app using the built plugin
 
 A 320 px viewport exposed clipped action buttons. The layout was corrected to stack them, with no horizontal overflow. Camera capture was also exercised at 390 px.
 
-Browser testing found and fixed disabled controls on initial registration, stale success messages after invalid selection, and pending camera/upload work surviving a form reset. The automated suite now contains 47 tests, including seven reset regressions using the SDK's same-object publication behavior.
+Browser testing found and fixed disabled controls on initial registration, stale success messages after invalid selection, and pending camera/upload work surviving a form reset.
+
+## Follow-up checks on 15 December 2026
+
+Mounted the release bundle in the internal browser with Svelte 5.40.2, Spectrum styles, a canvas video stream and a simulated Budibase form and upload API. These checks used a 320 px wide field.
+
+- Pressing Escape while permission was pending restored focus to **Open camera**. Granting permission afterwards left no live stream.
+- Capture and retake released the stream for review. During upload, focus moved to **Cancel**, then to **Retry** on failure. Retrying added the photo once and returned focus to **Open camera**.
+- A second capture appended a photo. Right Arrow reached the second preview, Escape returned focus to the first thumbnail, and removing the first photo left the second in place.
+- Resetting the live form stopped the stream and cleared the gallery.
+
+The native file chooser stalled in this browser run. Mounted component tests cover late file selections after reset or rebinding, delayed field registration, incomplete batch responses and overlapping uploads. The real device and database checks above are from September.
 
 ## Reproduce
 

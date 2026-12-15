@@ -10,7 +10,7 @@ import sveltePlugin from "rollup-plugin-svelte"
 // Mount the actual component with the same native Svelte 5 compilation as the
 // release bundle. Only the browser/device and Budibase form APIs are simulated.
 const window = new Window({ url: "https://camera.test" })
-for (const key of ["window", "document", "navigator", "Node", "Text", "Comment", "Document", "DocumentFragment", "Element", "HTMLElement", "SVGElement", "HTMLMediaElement", "HTMLVideoElement", "HTMLDialogElement", "Event", "CustomEvent", "MouseEvent", "KeyboardEvent", "MutationObserver"]) {
+for (const key of ["window", "document", "location", "navigator", "Node", "Text", "Comment", "Document", "DocumentFragment", "Element", "HTMLElement", "SVGElement", "HTMLMediaElement", "HTMLVideoElement", "HTMLDialogElement", "Event", "CustomEvent", "MouseEvent", "KeyboardEvent", "MutationObserver"]) {
   Object.defineProperty(globalThis, key, { configurable: true, writable: true, value: key === "window" ? window : window[key] })
 }
 globalThis.requestAnimationFrame = window.requestAnimationFrame.bind(window)
@@ -91,7 +91,7 @@ const fixture = async (t, options = {}) => {
       }
       let state = {
         fieldApi,
-        fieldSchema: { type: "attachment" },
+        fieldSchema: { type: options.fieldType || "attachment" },
         fieldState: { fieldId: `field-${field}`, value: defaultValue, defaultValue, lastUpdate, readonly: false, disabled: false, ...options.fieldState },
       }
       const store = writable(options.delayedRegistration ? {} : state)
@@ -134,7 +134,7 @@ const fixture = async (t, options = {}) => {
         mediaRequests.push(constraints)
         return options.getUserMedia?.(constraints) ?? Promise.resolve(mediaStream())
       },
-      enumerateDevices: async () => [{ kind: "videoinput", deviceId: "test-camera" }],
+      enumerateDevices: async () => options.devices || [{ kind: "videoinput", deviceId: "test-camera" }],
       addEventListener() {},
       removeEventListener() {},
     },
@@ -158,8 +158,10 @@ const fixture = async (t, options = {}) => {
     element.click()
     await settle()
   }
-  const choose = async (files = [new File(["sample"], "room.jpg", { type: "image/jpeg" })]) => {
-    const input = target.querySelector("input[type=file]")
+  const choose = async (
+    files = [new File(["sample"], "room.jpg", { type: "image/jpeg" })],
+    input = target.querySelector("input[type=file]")
+  ) => {
     Object.defineProperty(input, "files", { configurable: true, value: files })
     input.dispatchEvent(new window.Event("change", { bubbles: true }))
     await settle()
@@ -185,6 +187,58 @@ test("delayed field state enables editing when its registration subscription res
   assert.equal(app.button("Open camera").disabled, true)
   app.registrations[0].update({})
   await settle()
+  assert.equal(app.button("Open camera").disabled, false)
+  assert.equal(app.target.querySelector("input[type=file]").multiple, true)
+})
+
+test("a picker opened before a reset or rebind cannot upload into the new field", async t => {
+  const photo = { name: "room.jpg", url: "/room.jpg" }
+  const app = await fixture(t, { upload: async () => [photo] })
+  for (const change of [() => app.registrations[0].reset(), () => app.component.changeField("other")]) {
+    await app.click("Choose images")
+    const original = app.target.querySelector("input[type=file]")
+    change()
+    await settle()
+    await app.choose(undefined, original)
+    assert.equal(app.uploads.length, 0)
+  }
+  await app.choose()
+  assert.deepEqual(app.registrations.map(field => field.values), [[], [[photo]]])
+})
+
+test("replacing a field closes its preview even when the next field has a photo at the same index", async t => {
+  const oldPhoto = { name: "old.jpg", url: "/old.jpg" }
+  const newPhoto = { name: "new.jpg", url: "/new.jpg" }
+  const app = await fixture(t, { fieldState: { value: [oldPhoto] } })
+  await app.click("Preview old.jpg")
+  assert.equal(app.target.querySelector("dialog").open, true)
+  app.registrations[0].update({ value: [newPhoto] })
+  await settle()
+  assert.equal(app.target.querySelector("dialog").open, false)
+  await app.click("Preview new.jpg")
+  assert.equal(app.target.querySelector("dialog img").alt, "new.jpg")
+})
+
+test("a single attachment replaces the empty SDK array and clears to null on removal", async t => {
+  const photo = { name: "room.jpg", url: "/room.jpg" }
+  const app = await fixture(t, { fieldType: "attachment_single", upload: async () => [photo] })
+  assert.equal(app.target.querySelector("input[type=file]").multiple, false)
+  await app.choose()
+  await app.click("Remove room.jpg")
+  assert.deepEqual(app.registrations[0].values, [photo, null])
+})
+
+test("page hide invalidates the picker and prevents pending work on a restored page", async t => {
+  const upload = deferred()
+  const app = await fixture(t, { upload: () => upload.promise })
+  const original = app.target.querySelector("input[type=file]")
+  await app.choose()
+  window.dispatchEvent(new window.Event("pagehide"))
+  await settle()
+  upload.resolve([{ name: "room.jpg", url: "/room.jpg" }])
+  await app.choose(undefined, original)
+  assert.equal(app.uploads.length, 1)
+  assert.deepEqual(app.registrations[0].values, [])
   assert.equal(app.button("Open camera").disabled, false)
 })
 
@@ -225,6 +279,21 @@ test("closing a pending permission request releases its eventual stream", async 
   assert.equal(stream.track.stops, 1)
   assert.equal(app.target.querySelector("video"), null)
   assert.equal(app.button("Open camera").disabled, false)
+})
+
+test("Escape can close the camera immediately while permission is pending", async t => {
+  const permission = deferred()
+  const stream = mediaStream()
+  const app = await fixture(t, { getUserMedia: () => permission.promise })
+  app.button("Open camera").focus()
+  await app.click("Open camera")
+  assert.equal(document.activeElement?.getAttribute("aria-label"), "Close camera")
+  document.activeElement.dispatchEvent(new window.KeyboardEvent("keydown", { key: "Escape", bubbles: true }))
+  await settle()
+  assert.equal(document.activeElement, app.button("Open camera"))
+  permission.resolve(stream)
+  await settle()
+  assert.equal(stream.track.stops, 1)
 })
 
 test("rebinding while camera permission is pending releases the old field's stream", async t => {
@@ -276,17 +345,22 @@ test("upload completion cannot write to a field after rebinding", async t => {
   assert.equal(app.button("Open camera").disabled, false)
 })
 
-test("canceling an upload ignores its completion and permits a new successful upload", async t => {
-  const upload = deferred()
+test("a cancelled upload finishing during its replacement cannot clear the new request", async t => {
+  const first = deferred()
+  const second = deferred()
   const attachment = { name: "room.jpg", url: "https://camera.test/room.jpg" }
   let attempts = 0
-  const app = await fixture(t, { upload: () => ++attempts === 1 ? upload.promise : Promise.resolve([attachment]) })
+  const app = await fixture(t, { upload: () => ++attempts === 1 ? first.promise : second.promise })
   await app.choose()
   await app.click("Cancel")
-  upload.resolve([attachment])
+  await app.choose()
+  first.resolve([attachment])
   await settle()
   assert.deepEqual(app.registrations[0].values, [])
-  await app.choose()
+  assert(app.button("Cancel"))
+  assert.equal(app.button("Open camera").disabled, true)
+  second.resolve([attachment])
+  await settle()
   assert.deepEqual(app.registrations[0].values, [[attachment]])
   assert.match(app.target.textContent, /Photo added/)
 })
@@ -302,11 +376,41 @@ test("failed uploads retain the selected files for retry and append to existing 
   })
   await app.choose()
   assert.match(app.target.textContent, /couldn't upload your photo/)
+  assert.equal(document.activeElement?.textContent.trim(), "Retry")
   assert.deepEqual(app.registrations[0].values, [])
   await app.click("Retry")
   assert.equal(app.uploads[0][0], "test-view")
   assert.equal(app.uploads[0][1].get("file"), app.uploads[1][1].get("file"), "Retry must use the retained file")
   assert.deepEqual(app.registrations[0].values, [[existing, added]])
+  assert.equal(document.activeElement?.textContent.trim(), "Choose images")
+})
+
+test("a pending upload offers keyboard cancellation without stealing focus on completion", async t => {
+  const pending = deferred()
+  const app = await fixture(t, { upload: () => pending.promise })
+  const otherField = document.createElement("input")
+  app.target.appendChild(otherField)
+  app.button("Choose images").focus()
+  await app.choose()
+  assert.equal(document.activeElement?.textContent.trim(), "Cancel")
+  otherField.focus()
+  pending.resolve([{ name: "room.jpg", url: "/room.jpg" }])
+  await settle()
+  assert.equal(document.activeElement, otherField)
+  assert.match(app.target.textContent, /Photo added/)
+})
+
+test("a partial batch with a missing attachment cannot report success or change the form", async t => {
+  const first = { name: "first.jpg", url: "/first.jpg" }
+  const second = { name: "second.jpg", url: "/second.jpg" }
+  let attempt = 0
+  const app = await fixture(t, { upload: async () => ++attempt === 1 ? [first, null] : [first, second] })
+  await app.choose([first, second].map(file => new File(["photo"], file.name, { type: "image/jpeg" })))
+  assert.deepEqual(app.registrations[0].values, [])
+  assert.doesNotMatch(app.target.textContent, /photos added/)
+  await app.click("Retry")
+  assert.deepEqual(app.registrations[0].values, [[first, second]])
+  assert.match(app.target.textContent, /2 photos added/)
 })
 
 test("making a live field read-only releases the camera and prevents new uploads", async t => {
@@ -349,11 +453,45 @@ test("closing during stalled video playback releases the device and ignores late
   assert.equal(app.target.querySelector("video").srcObject, stream)
   await app.click("Close camera")
   assert.equal(app.target.querySelector("video"), null)
-  assert(stream.track.stops >= 1)
+  assert.equal(stream.track.stops, 1)
   playback.resolve()
   await settle()
+  assert.equal(stream.track.stops, 1)
   assert.equal(app.target.querySelector("video"), null)
   assert.equal(app.button("Open camera").disabled, false)
+})
+
+test("switching camera releases the old device and only responds to the current track ending", async t => {
+  const first = mediaStream()
+  const second = mediaStream()
+  const devices = ["test-camera", "front"].map(deviceId => ({ kind: "videoinput", deviceId }))
+  const app = await fixture(t, {
+    devices,
+    getUserMedia: async ({ video }) => video.deviceId ? second : first,
+  })
+  await app.click("Open camera")
+  await app.click("Switch camera")
+  assert.deepEqual(app.mediaRequests[1].video.deviceId, { exact: "front" })
+  assert.equal(first.track.stops, 1)
+  first.track.dispatchEvent(new window.Event("ended"))
+  await settle()
+  assert.equal(app.target.querySelector("video").srcObject, second)
+  second.track.dispatchEvent(new window.Event("ended"))
+  await settle()
+  assert.match(app.target.textContent, /camera disconnected/)
+  assert.equal(app.target.querySelector("video"), null)
+  assert.equal(second.track.stops, 1)
+})
+
+test("closing a camera prevents a late constraints failure from opening a fallback device", async t => {
+  const permission = deferred()
+  const app = await fixture(t, { getUserMedia: () => permission.promise })
+  await app.click("Open camera")
+  await app.click("Close camera")
+  permission.reject(Object.assign(new Error(), { name: "OverconstrainedError" }))
+  await settle()
+  assert.equal(app.mediaRequests.length, 1)
+  assert.equal(app.target.querySelector('[role="alert"]'), null)
 })
 
 test("unmounting during permission and upload requests prevents late device or form changes", async t => {

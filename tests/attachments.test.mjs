@@ -9,6 +9,7 @@ const {
   attachmentUrl,
   attachmentSize,
   isImageAttachment,
+  isImageFile,
 } = await import(`data:text/javascript;base64,${Buffer.from(source).toString("base64")}`)
 
 test("gallery entries preserve original removal indices across empty values", () => {
@@ -56,4 +57,13 @@ test("size labels gracefully handle unknown, invalid and large attachment sizes"
   assert.equal(attachmentSize({ size: "2048" }), "2 KB")
   assert.equal(attachmentSize({ size: 1536 * 1024 }), "1.5 MB")
   assert.equal(attachmentSize({ size: 2.5 * 1024 * 1024 * 1024 }), "2.5 GB")
+})
+
+test("the picker and gallery agree on image extensions when the MIME type is missing", () => {
+  for (const name of ["room.JPG", "scan.tiff", "portrait.heif", "icon.ico"]) {
+    assert.equal(isImageFile({ name }), true)
+    assert.equal(isImageAttachment({ name }), true)
+  }
+  assert.equal(isImageFile({ name: "notes.jpg", type: "text/plain" }), false)
+  assert.equal(isImageFile({ name: "jpg" }), false)
 })

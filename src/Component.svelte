@@ -3,10 +3,13 @@
   import { writable } from "svelte/store"
   import Attachments from "./Attachments.svelte"
   import Icon from "./Icon.svelte"
+  import { attachmentEntries, attachmentList, attachmentUrl, isImageFile } from "./utils/attachments.js"
   import {
     captureVideoFrame,
     enumerateVideoInputs,
     getCameraErrorMessage,
+    playVideo,
+    requestCameraStream,
     stopMediaStream,
   } from "./utils/media.js"
 
@@ -34,8 +37,7 @@
   let fieldValue
   let unsubscribe
   let registration = null
-  let fieldVersion = 0
-  let externalFieldRevision = 0
+  let fieldRevision = 0
   let currentFieldWrite = null
   let destroyed = false
 
@@ -49,26 +51,23 @@
   let openingCamera = false
   let capturing = false
   let cameraError = null
-  let cameraSession = 0
-  let captureController
-  let playbackController
+  let cameraController
   let trackCleanup
-  let capturedBlob = null
-  let capturedUrl = null
+  let review = null
   let previewRatio = 4 / 3
 
   let uploading = false
-  let uploadSession = 0
   let uploadError = null
-  let pendingFiles = []
-  let uploadKind = null
+  let pendingUpload = null
   let statusMessage = ""
   let fileInputEl
   let openButtonEl
+  let closeButtonEl
+  let chooseButtonEl
+  let uploadActionEl
   let usePhotoButtonEl
   let fieldEl
 
-  const normaliseValue = value => (Array.isArray(value) ? value : value ? [value] : [])
   const toCssLength = value => {
     const text = `${value ?? ""}`.trim()
     if (/^\d+(?:\.\d+)?$/.test(text)) return `${text}px`
@@ -85,30 +84,38 @@
   $: disabled = !!fieldState?.disabled
   $: editable = !!fieldApi && !!fieldState && !readOnly && !disabled && !inBuilder
   $: busy = openingCamera || capturing || uploading
-  $: cameraActive = !!(stream || openingCamera || capturedUrl)
-  $: photos = normaliseValue(fieldValue).filter(Boolean)
+  $: cameraActive = !!(stream || openingCamera || review)
+  $: photos = attachmentEntries(fieldValue)
+  $: multiple =
+    fieldSchema?.type === "attachment" ||
+    (fieldSchema?.type !== "attachment_single" && Array.isArray(fieldValue))
   $: fieldErrorId = fieldState?.fieldId ? `${fieldState.fieldId}-camera-error` : undefined
 
+  // Event handlers can run twice before Svelte refreshes editable and busy.
   const canEdit = () =>
     !!fieldApi && !!fieldState && !fieldState.readonly && !fieldState.disabled && !$builderStore?.inBuilder
 
   const isBusy = () => openingCamera || capturing || uploading
-
-  const isArrayAttachmentField = () =>
-    Array.isArray(fieldValue) || fieldSchema?.type === "attachment"
 
   const getUploadSourceId = () => {
     const source = formContext?.dataSource
     return source?.type === "viewV2" ? source.id : source?.tableId
   }
 
-  const revokeCapturedUrl = () => {
-    if (capturedUrl) URL.revokeObjectURL(capturedUrl)
-    capturedUrl = null
-    capturedBlob = null
+  // Buttons are replaced as the camera and upload progress. Keep keyboard
+  // focus in the field unless the user has already moved elsewhere.
+  const focusAfterUpdate = async getButton => {
+    const revision = fieldRevision
+    const previous = document.activeElement
+    if (previous !== document.body && !fieldEl?.contains(previous)) return
+    await tick()
+    if (destroyed || revision !== fieldRevision) return
+    if (document.activeElement === previous || document.activeElement === document.body) {
+      getButton()?.focus()
+    }
   }
 
-  const stopCamera = () => {
+  const releaseStream = () => {
     trackCleanup?.()
     trackCleanup = null
     stopMediaStream(stream)
@@ -120,45 +127,42 @@
   }
 
   const cancelUpload = (announce = true) => {
-    uploadSession += 1
     uploading = false
-    pendingFiles = []
+    pendingUpload = null
     uploadError = null
-    uploadKind = null
-    if (announce) statusMessage = "Upload canceled."
+    if (announce) {
+      statusMessage = "Upload cancelled."
+      focusAfterUpdate(() => (review ? usePhotoButtonEl : chooseButtonEl))
+    }
   }
 
   const closeCamera = (restoreFocus = false) => {
-    cameraSession += 1
-    captureController?.abort()
-    captureController = null
-    playbackController?.abort()
-    playbackController = null
+    cameraController?.abort()
+    cameraController = null
     openingCamera = false
     capturing = false
     cameraError = null
-    if (uploadKind === "capture") cancelUpload(false)
-    revokeCapturedUrl()
-    stopCamera()
-    if (restoreFocus) tick().then(() => !destroyed && openButtonEl?.focus())
+    if (pendingUpload?.kind === "capture") cancelUpload(false)
+    if (review) URL.revokeObjectURL(review.url)
+    review = null
+    releaseStream()
+    if (restoreFocus) focusAfterUpdate(() => openButtonEl)
   }
 
   const clearFieldWork = () => {
+    fieldRevision += 1
+    currentFieldWrite = null
     closeCamera()
     cancelUpload(false)
     statusMessage = ""
   }
 
-  const invalidateFieldWork = () => {
-    fieldVersion += 1
-    currentFieldWrite = null
-    clearFieldWork()
-  }
-
   // Passing the dependencies explicitly also re-registers when bindings or form steps change.
   const registerField = (selectedField, step) => {
     if (registration?.field === selectedField && registration?.step === step) return
-    invalidateFieldWork()
+    clearFieldWork()
+    const nextRegistration = { field: selectedField, step }
+    registration = nextRegistration
     unsubscribe?.()
     unsubscribe = null
     fieldApi?.deregister?.()
@@ -166,15 +170,15 @@
     fieldState = null
     fieldSchema = null
     fieldValue = null
-    registration = { field: selectedField, step }
     if (!formApi || !selectedField) return
-    const version = fieldVersion
     const formField = formApi.registerField(selectedField, "attachment", [], false, false, undefined, step)
     let receivedState = false
     unsubscribe = formField?.subscribe(value => {
-      if (destroyed || version !== fieldVersion) return
+      if (destroyed || registration !== nextRegistration) return
       const nextState = value?.fieldState
-      const ownWrite = currentFieldWrite && !currentFieldWrite.observed &&
+      const ownWrite =
+        currentFieldWrite &&
+        !currentFieldWrite.observed &&
         value?.fieldApi === currentFieldWrite.api &&
         nextState?.value === currentFieldWrite.value
 
@@ -182,10 +186,7 @@
       // same default value and timestamp, so external publications end pending
       // work even when the value appears unchanged. Our synchronous writes are exempt.
       if (ownWrite) currentFieldWrite.observed = true
-      else if (receivedState) {
-        externalFieldRevision += 1
-        clearFieldWork()
-      }
+      else if (receivedState) clearFieldWork()
       receivedState ||= !!nextState
       fieldState = nextState
       fieldApi = value?.fieldApi
@@ -194,32 +195,30 @@
     })
   }
 
-  $: if (readOnly || disabled || inBuilder) {
-    closeCamera()
-    cancelUpload(false)
-  }
+  // The builder store is independent of the form field subscription.
+  $: if (inBuilder) clearFieldWork()
 
   const setValue = next => {
     if (!canEdit()) return false
-    const value = isArrayAttachmentField() ? normaliseValue(next) : normaliseValue(next)[0] || null
-    const write = { api: fieldApi, value, version: fieldVersion, revision: externalFieldRevision, observed: false }
+    const value = multiple ? next : next[0] || null
+    const write = { api: fieldApi, value, observed: false }
     currentFieldWrite = write
     try {
       write.api.setValue(value)
+      // A synchronous reset or rebind clears the write and wins over its result.
+      if (currentFieldWrite !== write) return false
+      fieldValue = value
+      return true
     } finally {
       if (currentFieldWrite === write) currentFieldWrite = null
     }
-    // Another subscriber may synchronously reset or replace the field while our
-    // write is being published. Keep that newer value and avoid a stale success.
-    if (destroyed || write.version !== fieldVersion || write.revision !== externalFieldRevision || write.api !== fieldApi) return false
-    fieldValue = value
-    return true
   }
 
   const updateDeviceList = async () => {
-    const session = cameraSession
+    const signal = cameraController?.signal
+    if (!signal || !stream) return
     const devices = await enumerateVideoInputs()
-    if (!destroyed && session === cameraSession) deviceList = devices
+    if (!signal.aborted) deviceList = devices
   }
 
   const syncPreviewRatio = () => {
@@ -228,57 +227,28 @@
     }
   }
 
-  const playVideo = (video, signal) => new Promise((resolve, reject) => {
-    let timer
-    const settle = error => {
-      clearTimeout(timer)
-      signal?.removeEventListener("abort", onAbort)
-      error ? reject(error) : resolve()
-    }
-    const onAbort = () => settle(new DOMException("Camera operation canceled", "AbortError"))
-    if (signal?.aborted) return onAbort()
-    signal?.addEventListener("abort", onAbort, { once: true })
-    timer = setTimeout(() => settle(new Error("The camera took too long to start. Please try again.")), 10000)
-    try {
-      Promise.resolve(video.play()).then(() => settle(), settle)
-    } catch (error) {
-      settle(error)
-    }
-  })
-
   const openCamera = async ({ deviceId = null, mode = null } = {}) => {
     if (!canEdit() || isBusy()) return
     if (!globalThis.navigator?.mediaDevices?.getUserMedia) {
-      cameraError = globalThis.isSecureContext === false
-        ? "The camera needs a secure connection. Open this app with HTTPS, or choose an image instead."
-        : "This browser cannot open a camera. Choose an image from your device instead."
+      cameraError =
+        globalThis.isSecureContext === false
+          ? "The camera needs a secure connection. Open this app with HTTPS, or choose an image instead."
+          : "This browser cannot open a camera. Choose an image from your device instead."
       return
     }
-    const session = ++cameraSession
-    const controller = new AbortController()
-    playbackController = controller
-    cameraError = null
-    uploadError = null
-    pendingFiles = []
+    closeCamera()
+    cancelUpload(false)
     statusMessage = ""
-    revokeCapturedUrl()
-    stopCamera()
+    cameraController = new AbortController()
+    const { signal } = cameraController
     openingCamera = true
-    let requestedStream
-    const video = { width: { ideal: 1920 }, height: { ideal: 1080 } }
-    if (deviceId) video.deviceId = { exact: deviceId }
-    else video.facingMode = { ideal: mode || facingMode }
+    focusAfterUpdate(() => closeButtonEl)
 
     try {
-      // Await every permission request so canceled requests still release their eventual stream.
-      try {
-        requestedStream = await navigator.mediaDevices.getUserMedia({ video, audio: false })
-      } catch (error) {
-        if (session !== cameraSession || destroyed) return
-        if (error?.name !== "OverconstrainedError") throw error
-        requestedStream = await navigator.mediaDevices.getUserMedia({ video: true, audio: false })
-      }
-      if (session !== cameraSession || destroyed || !canEdit()) {
+      // Permission prompts cannot be aborted. Release a late stream here, before
+      // handing ownership to the viewfinder and its normal cleanup.
+      const requestedStream = await requestCameraStream({ deviceId, facingMode: mode || facingMode, signal })
+      if (signal.aborted || !canEdit()) {
         stopMediaStream(requestedStream)
         return
       }
@@ -288,43 +258,30 @@
       activeDeviceId = settings.deviceId || deviceId || activeDeviceId
       facingMode = settings.facingMode || mode || facingMode
       const onEnded = () => {
-        if (session !== cameraSession || stream !== requestedStream) return
-        closeCamera()
+        if (signal.aborted || stream !== requestedStream) return
+        closeCamera(fieldEl?.contains(document.activeElement))
         cameraError = "The camera disconnected. Reconnect it, then try again."
       }
       track?.addEventListener?.("ended", onEnded)
       trackCleanup = () => track?.removeEventListener?.("ended", onEnded)
       await tick()
-      if (session !== cameraSession || destroyed) {
-        stopMediaStream(requestedStream)
-        return
-      }
+      if (signal.aborted) return
       const preview = videoEl
       if (!preview) throw new Error("The camera preview could not open. Please try again.")
       preview.srcObject = requestedStream
       preview.muted = true
       preview.playsInline = true
-      await playVideo(preview, controller.signal)
-      if (session !== cameraSession || destroyed) {
-        stopMediaStream(requestedStream)
-        return
-      }
+      await playVideo(preview, signal)
+      if (signal.aborted) return
       if (track?.readyState === "ended") throw new Error("The camera disconnected. Please try again.")
       syncPreviewRatio()
-      openingCamera = false
-      await updateDeviceList()
+      updateDeviceList()
     } catch (error) {
-      if (session !== cameraSession || destroyed) {
-        stopMediaStream(requestedStream)
-        return
-      }
-      stopCamera()
+      if (signal.aborted) return
+      closeCamera(document.activeElement === closeButtonEl)
       cameraError = getCameraErrorMessage(error)
     } finally {
-      if (session === cameraSession && !destroyed) {
-        openingCamera = false
-        playbackController = null
-      }
+      if (!signal.aborted) openingCamera = false
     }
   }
 
@@ -332,106 +289,102 @@
     if (!stream || isBusy() || !canEdit()) return
     const currentIndex = deviceList.findIndex(device => device.deviceId === activeDeviceId)
     const next = deviceList.length > 1 ? deviceList[(currentIndex + 1) % deviceList.length] : null
-    await openCamera(next ? { deviceId: next.deviceId } : { mode: facingMode === "environment" ? "user" : "environment" })
+    await openCamera(
+      next ? { deviceId: next.deviceId } : { mode: facingMode === "environment" ? "user" : "environment" }
+    )
   }
 
   const capture = async () => {
     if (!stream || !videoEl || !canEdit() || isBusy()) return
-    const session = cameraSession
+    const { signal } = cameraController
     const preview = videoEl
-    const controller = new AbortController()
-    captureController = controller
     capturing = true
     cameraError = null
     statusMessage = ""
     try {
-      if (preview.paused) await playVideo(preview, controller.signal)
-      if (session !== cameraSession || controller.signal.aborted) return
+      if (preview.paused) await playVideo(preview, signal)
+      if (signal.aborted) return
       const blob = await captureVideoFrame(preview, {
         timeoutMs: 8000,
-        signal: controller.signal,
+        signal,
         mirror: mirrorPreview,
       })
-      if (session !== cameraSession || destroyed || controller.signal.aborted || !canEdit()) return
+      if (signal.aborted || !canEdit()) return
       if (!blob?.size) throw new Error("Capture failed")
-      revokeCapturedUrl()
-      capturedBlob = blob
-      capturedUrl = URL.createObjectURL(blob)
-      stopCamera()
+      review = { blob, url: URL.createObjectURL(blob) }
+      releaseStream()
       capturing = false
-      await tick()
-      if (session === cameraSession && !destroyed) usePhotoButtonEl?.focus()
+      focusAfterUpdate(() => usePhotoButtonEl)
     } catch (error) {
-      if (session !== cameraSession || destroyed || error?.name === "AbortError") return
-      cameraError = error?.message === "Camera not ready"
-        ? "The camera is still starting. Try taking the photo again in a moment."
-        : "We couldn't take that photo. Please try again."
+      if (signal.aborted) return
+      cameraError =
+        error?.message === "Camera not ready"
+          ? "The camera is still starting. Try taking the photo again in a moment."
+          : "We couldn't take that photo. Please try again."
     } finally {
-      if (session === cameraSession && !destroyed) {
-        capturing = false
-        captureController = null
-      }
+      if (!signal.aborted) capturing = false
     }
   }
 
   const retake = () => {
-    if (!canEdit() || isBusy()) return
-    uploadError = null
-    pendingFiles = []
-    uploadKind = null
     openCamera({ deviceId: activeDeviceId })
   }
 
   const uploadFiles = async (files, kind = "files") => {
-    if (!files.length || !canEdit() || uploading || openingCamera || capturing) return
-    const version = fieldVersion
-    const targetApi = fieldApi
+    if (!files.length || !canEdit() || isBusy()) return
     const sourceId = getUploadSourceId()
-    const session = ++uploadSession
-    const stillCurrent = () => !destroyed && session === uploadSession && version === fieldVersion && fieldApi === targetApi && sourceId === getUploadSourceId() && canEdit()
-    pendingFiles = files
-    uploadKind = kind
+    const request = { files, kind }
+    const stillCurrent = () => pendingUpload === request && sourceId === getUploadSourceId() && canEdit()
+    pendingUpload = request
     uploadError = null
     statusMessage = ""
     uploading = true
+    focusAfterUpdate(() => uploadActionEl)
     try {
       if (!sourceId) throw new Error("missing-source")
       const data = new FormData()
       files.forEach(file => data.append("file", file))
       const uploaded = await API.uploadAttachment(sourceId, data)
       if (!stillCurrent()) return
-      if (!Array.isArray(uploaded) || uploaded.length !== files.length) throw new Error("incomplete-upload")
-      const next = isArrayAttachmentField() ? [...normaliseValue(fieldValue), ...uploaded] : uploaded
-      if (!setValue(next) || !stillCurrent()) return
-      if (kind === "capture") {
-        revokeCapturedUrl()
-        cameraSession += 1
+      if (
+        !Array.isArray(uploaded) ||
+        uploaded.length !== files.length ||
+        !files.every((_, index) => attachmentUrl(uploaded[index]))
+      ) {
+        throw new Error("incomplete-upload")
       }
-      pendingFiles = []
-      uploadKind = null
-      statusMessage = uploaded.length === 1
-        ? "Photo added. Save the form to keep it."
-        : `${uploaded.length} photos added. Save the form to keep them.`
-      uploading = false
-      await tick()
-      if (stillCurrent() && kind === "capture") openButtonEl?.focus()
+      const next = multiple ? [...attachmentList(fieldValue), ...uploaded] : uploaded
+      if (!setValue(next) || !stillCurrent()) return
+      if (kind === "capture") closeCamera(true)
+      else focusAfterUpdate(() => chooseButtonEl)
+      statusMessage =
+        uploaded.length === 1
+          ? "Photo added. Save the form to keep it."
+          : `${uploaded.length} photos added. Save the form to keep them.`
     } catch (error) {
       if (!stillCurrent()) return
-      uploadError = error?.message === "missing-source"
-        ? "This form needs a data source before photos can be added."
-        : "We couldn't upload your photo. Try again."
+      uploadError =
+        error?.message === "missing-source"
+          ? "This form needs a data source before photos can be added."
+          : "We couldn't upload your photo. Try again."
+      focusAfterUpdate(() => uploadActionEl)
     } finally {
-      if (session === uploadSession && !destroyed) uploading = false
+      if (pendingUpload === request) {
+        uploading = false
+        if (!uploadError) pendingUpload = null
+      }
     }
   }
 
   const saveCaptured = () => {
-    if (!capturedBlob || !canEdit() || isBusy()) return
+    if (!review || !canEdit() || isBusy()) return
     const name = `photo-${new Date().toISOString().replace(/[:.]/g, "-")}.jpg`
-    uploadFiles([new File([capturedBlob], name, { type: capturedBlob.type || "image/jpeg" })], "capture")
+    uploadFiles([new File([review.blob], name, { type: review.blob.type || "image/jpeg" })], "capture")
   }
 
-  const retryUpload = () => uploadFiles(pendingFiles, uploadKind)
+  const retryUpload = () => {
+    if (pendingUpload) uploadFiles(pendingUpload.files, pendingUpload.kind)
+  }
 
   const openFilePicker = () => {
     if (!canEdit() || isBusy()) return
@@ -439,25 +392,24 @@
   }
 
   const handleFileChange = event => {
+    // A native file picker can return after this field has been reset or rebound.
+    if (event.currentTarget !== fileInputEl || destroyed) return
     const selected = Array.from(event.target.files || [])
     event.target.value = ""
     if (!selected.length || !canEdit() || isBusy()) return
-    const invalid = selected.some(file =>
-      !(file.type?.startsWith("image/") || (!file.type && /\.(avif|bmp|gif|heic|heif|ico|jpe?g|png|svg|tiff?|webp)$/i.test(file.name)))
-    )
-    if (invalid) {
+    if (!selected.every(isImageFile)) {
       statusMessage = ""
       uploadError = "Choose image files only, such as JPG, PNG, WEBP, or HEIC."
-      pendingFiles = []
+      pendingUpload = null
       return
     }
     closeCamera()
-    uploadFiles(isArrayAttachmentField() ? selected : selected.slice(0, 1))
+    uploadFiles(multiple ? selected : selected.slice(0, 1))
   }
 
   const handleRemoveAttachment = ({ detail }) => {
     if (!canEdit() || isBusy()) return
-    const current = normaliseValue(fieldValue)
+    const current = attachmentList(fieldValue)
     if (!Number.isInteger(detail?.index) || detail.index < 0 || detail.index >= current.length) return
     if (detail.file && current[detail.index] !== detail.file) return
     if (setValue(current.filter((_, index) => index !== detail.index))) {
@@ -468,12 +420,13 @@
   const onVisibilityChange = () => {
     if (document.visibilityState !== "visible" && (stream || openingCamera || capturing)) closeCamera()
   }
-  const onPageHide = () => {
-    closeCamera()
-    cancelUpload(false)
-  }
   const onKeydown = event => {
-    if (event.key === "Escape" && cameraActive && fieldEl?.contains(document.activeElement) && !document.activeElement?.closest("dialog[open]")) {
+    if (
+      event.key === "Escape" &&
+      cameraActive &&
+      fieldEl?.contains(document.activeElement) &&
+      !document.activeElement?.closest("dialog[open]")
+    ) {
       event.preventDefault()
       closeCamera(true)
     }
@@ -481,18 +434,18 @@
 
   onMount(() => {
     document.addEventListener("visibilitychange", onVisibilityChange)
-    window.addEventListener("pagehide", onPageHide)
+    window.addEventListener("pagehide", clearFieldWork)
     navigator.mediaDevices?.addEventListener?.("devicechange", updateDeviceList)
     return () => {
       document.removeEventListener("visibilitychange", onVisibilityChange)
-      window.removeEventListener("pagehide", onPageHide)
+      window.removeEventListener("pagehide", clearFieldWork)
       navigator.mediaDevices?.removeEventListener?.("devicechange", updateDeviceList)
     }
   })
 
   onDestroy(() => {
     destroyed = true
-    invalidateFieldWork()
+    clearFieldWork()
     unsubscribe?.()
     fieldApi?.deregister?.()
   })
@@ -509,17 +462,25 @@
   use:styleable={$component.styles}
 >
   {#if !formContext}
-    <div class="setup-message"><Icon name="camera" /><span>Place this camera inside a form to start adding photos.</span></div>
+    <div class="setup-message">
+      <Icon name="camera" />
+      <span>Place this camera inside a form to start adding photos.</span>
+    </div>
   {:else}
     {#if label}
       <label
         for={fieldState?.fieldId}
         class={`spectrum-FieldLabel spectrum-FieldLabel--sizeM spectrum-Form-itemLabel ${labelClass}`}
-      >{label}</label>
+      >
+        {label}
+      </label>
     {/if}
     <div class="spectrum-Form-itemField">
       {#if !field}
-        <div class="setup-message"><Icon name="camera" /><span>Select an attachment field in the camera settings.</span></div>
+        <div class="setup-message">
+          <Icon name="camera" />
+          <span>Select an attachment field in the camera settings.</span>
+        </div>
       {:else}
         <div
           class="camera-field"
@@ -534,18 +495,26 @@
           style:--camera-preview-ratio={previewRatio}
         >
           <div class="field-header">
-            <div class="field-heading"><span class="header-icon"><Icon name="camera" size={18} /></span><span>{readOnly || disabled || photos.length ? "Photos" : "Add photos"}</span></div>
+            <div class="field-heading">
+              <span class="header-icon"><Icon name="camera" size={18} /></span>
+              <span>{readOnly || disabled || photos.length ? "Photos" : "Add photos"}</span>
+            </div>
             <span class="count-badge">
               {#if readOnly}<Icon name="lock" size={12} />{/if}
-              {photos.length} {photos.length === 1 ? "photo" : "photos"}
+              {photos.length}
+              {photos.length === 1 ? "photo" : "photos"}
             </span>
           </div>
 
           {#if cameraActive}
             <div class="camera-stage">
               <div class="viewfinder">
-                {#if capturedUrl}
-                  <img class="media" src={capturedUrl} alt="Capture ready for review before adding it to the form" />
+                {#if review}
+                  <img
+                    class="media"
+                    src={review.url}
+                    alt="Capture ready for review before adding it to the form"
+                  />
                 {:else}
                   <!-- svelte-ignore a11y_media_has_caption -->
                   <video
@@ -560,78 +529,275 @@
                     muted
                   ></video>
                   {#if showGrid && !openingCamera}
-                    <div class="composition-grid" aria-hidden="true"><span></span><span></span><span></span><span></span></div>
+                    <div class="composition-grid" aria-hidden="true">
+                      <span></span>
+                      <span></span>
+                      <span></span>
+                      <span></span>
+                    </div>
                   {/if}
                 {/if}
                 <div class="viewfinder-top">
-                  <span class="live-badge" class:review-badge={!!capturedUrl}>
-                    {#if capturedUrl}<Icon name="check" size={12} /> Review
-                    {:else if openingCamera}<span class="status-dot"></span> Starting
-                    {:else}<span class="status-dot"></span> Live{/if}
+                  <span class="live-badge" class:review-badge={!!review}>
+                    {#if review}
+                      <Icon name="check" size={12} /> Review
+                    {:else}
+                      <span class="status-dot"></span>
+                      {openingCamera ? "Starting" : "Live"}
+                    {/if}
                   </span>
                   <div class="viewfinder-tools">
-                    {#if !capturedUrl}
-                      <button type="button" class="icon-button dark" class:active={showGrid} aria-label="Composition grid" aria-pressed={showGrid} title="Composition grid" on:click={() => (showGrid = !showGrid)} disabled={busy}><Icon name="grid" size={18} /></button>
-                      <button type="button" class="icon-button dark" class:active={mirrorPreview} aria-label="Mirror photo" aria-pressed={mirrorPreview} title="Mirror photo" on:click={() => (mirrorPreview = !mirrorPreview)} disabled={busy}><Icon name="flip" size={18} /></button>
+                    {#if !review}
+                      <button
+                        type="button"
+                        class="icon-button dark"
+                        class:active={showGrid}
+                        aria-label="Composition grid"
+                        aria-pressed={showGrid}
+                        title="Composition grid"
+                        on:click={() => (showGrid = !showGrid)}
+                        disabled={busy}
+                      >
+                        <Icon name="grid" size={18} />
+                      </button>
+                      <button
+                        type="button"
+                        class="icon-button dark"
+                        class:active={mirrorPreview}
+                        aria-label="Mirror photo"
+                        aria-pressed={mirrorPreview}
+                        title="Mirror photo"
+                        on:click={() => (mirrorPreview = !mirrorPreview)}
+                        disabled={busy}
+                      >
+                        <Icon name="flip" size={18} />
+                      </button>
                     {/if}
-                    <button type="button" class="icon-button dark" aria-label={capturedUrl ? "Discard photo" : "Close camera"} title={capturedUrl ? "Discard photo" : "Close camera"} on:click={() => closeCamera(true)}><Icon name="x" size={18} /></button>
+                    <button
+                      type="button"
+                      class="icon-button dark"
+                      bind:this={closeButtonEl}
+                      aria-label={review ? "Discard photo" : "Close camera"}
+                      title={review ? "Discard photo" : "Close camera"}
+                      on:click={() => closeCamera(true)}
+                    >
+                      <Icon name="x" size={18} />
+                    </button>
                   </div>
                 </div>
                 {#if openingCamera || capturing}
-                  <div class="camera-loading" role="status"><span class="spinner"></span><span>{capturing ? "Taking photo…" : "Opening camera…"}</span>{#if openingCamera}<small>Allow camera access if your browser asks.</small>{/if}</div>
+                  <div class="camera-loading" role="status">
+                    <span class="spinner"></span>
+                    <span>{capturing ? "Taking photo…" : "Opening camera…"}</span>
+                    {#if openingCamera}<small>Allow camera access if your browser asks.</small>{/if}
+                  </div>
                 {/if}
               </div>
-              {#if !capturedUrl}
+              {#if !review}
                 <div class="capture-controls">
-                  <button type="button" class="icon-button dark" aria-label="Choose images from device" title="Choose images" on:click={openFilePicker} disabled={!editable || busy}><Icon name="image" size={21} /></button>
-                  <button type="button" class="shutter" aria-label="Take photo" on:click={capture} disabled={!editable || busy || !stream}><span></span></button>
-                  <button type="button" class="icon-button dark" aria-label="Switch camera" title="Switch camera" on:click={switchCamera} disabled={!editable || busy || !stream}><Icon name="switch-camera" size={22} /></button>
+                  <button
+                    type="button"
+                    class="icon-button dark"
+                    aria-label="Choose images from device"
+                    title="Choose images"
+                    on:click={openFilePicker}
+                    disabled={!editable || busy}
+                  >
+                    <Icon name="image" size={21} />
+                  </button>
+                  <button
+                    type="button"
+                    class="shutter"
+                    aria-label="Take photo"
+                    on:click={capture}
+                    disabled={!editable || busy || !stream}
+                  >
+                    <span></span>
+                  </button>
+                  <button
+                    type="button"
+                    class="icon-button dark"
+                    aria-label="Switch camera"
+                    title="Switch camera"
+                    on:click={switchCamera}
+                    disabled={!editable || busy || !stream}
+                  >
+                    <Icon name="switch-camera" size={22} />
+                  </button>
                 </div>
                 <div class="capture-hint">{mirrorPreview ? "Mirrored photo" : "Take photo"}</div>
               {/if}
             </div>
-            {#if capturedUrl}
+            {#if review}
               <div class="review-panel">
-                <div class="review-copy"><strong>Review photo</strong><span>Save the form after adding the photo.</span></div>
+                <div class="review-copy">
+                  <strong>Review photo</strong>
+                  <span>Save the form after adding the photo.</span>
+                </div>
                 <div class="button-row">
-                  <button type="button" class="button spectrum-Button spectrum-Button--sizeM spectrum-Button--secondary" on:click={retake} disabled={!editable || busy}><Icon name="refresh" size={16} />Retake</button>
-                  <button type="button" class="button spectrum-Button spectrum-Button--sizeM spectrum-Button--cta" bind:this={usePhotoButtonEl} on:click={saveCaptured} disabled={!editable || busy}><Icon name="check" size={17} />Use photo</button>
+                  <button
+                    type="button"
+                    class="button spectrum-Button spectrum-Button--sizeM spectrum-Button--secondary"
+                    on:click={retake}
+                    disabled={!editable || busy}
+                  >
+                    <Icon name="refresh" size={16} />Retake
+                  </button>
+                  <button
+                    type="button"
+                    class="button spectrum-Button spectrum-Button--sizeM spectrum-Button--cta"
+                    bind:this={usePhotoButtonEl}
+                    on:click={saveCaptured}
+                    disabled={!editable || busy}
+                  >
+                    <Icon name="check" size={17} />Use photo
+                  </button>
                 </div>
               </div>
             {/if}
           {:else if readOnly || disabled}
             {#if !photos.length}
-              <div class="restricted-empty"><Icon name={readOnly ? "lock" : "image"} size={27} /><strong>No photos added</strong><span>{readOnly ? "This field is read-only." : "This field is currently disabled."}</span></div>
+              <div class="restricted-empty">
+                <Icon name={readOnly ? "lock" : "image"} size={27} />
+                <strong>No photos added</strong>
+                <span>{readOnly ? "This field is read-only." : "This field is currently disabled."}</span>
+              </div>
             {:else}
               <div class="restricted-note">{readOnly ? "Read-only" : "This field is currently disabled"}</div>
             {/if}
           {:else}
             <div class="idle-panel">
-              <p class="idle-copy">{inBuilder ? "Run the app to use the camera." : "Take a photo or choose images."}</p>
+              <p class="idle-copy">
+                {inBuilder ? "Run the app to use the camera." : "Take a photo or choose images."}
+              </p>
               <div class="button-row idle-actions">
-                <button type="button" id={fieldState?.fieldId} bind:this={openButtonEl} class="button spectrum-Button spectrum-Button--sizeM spectrum-Button--cta" aria-label="Open camera" on:click={() => openCamera()} disabled={!editable || busy} aria-describedby={fieldState?.error ? fieldErrorId : undefined}><Icon name="camera" size={17} />Open camera</button>
-                <button type="button" class="button spectrum-Button spectrum-Button--sizeM spectrum-Button--secondary" on:click={openFilePicker} disabled={!editable || busy}><Icon name="image" size={17} />Choose images</button>
+                <button
+                  type="button"
+                  id={fieldState?.fieldId}
+                  bind:this={openButtonEl}
+                  class="button spectrum-Button spectrum-Button--sizeM spectrum-Button--cta"
+                  aria-label="Open camera"
+                  on:click={() => openCamera()}
+                  disabled={!editable || busy}
+                  aria-describedby={fieldState?.error ? fieldErrorId : undefined}
+                >
+                  <Icon name="camera" size={17} />Open camera
+                </button>
+                <button
+                  type="button"
+                  bind:this={chooseButtonEl}
+                  class="button spectrum-Button spectrum-Button--sizeM spectrum-Button--secondary"
+                  on:click={openFilePicker}
+                  disabled={!editable || busy}
+                >
+                  <Icon name="image" size={17} />Choose images
+                </button>
               </div>
             </div>
           {/if}
 
           {#if cameraError}
-            <div class="notice error-notice" role="alert"><Icon name="alert" size={18} /><div><strong>{stream ? "Photo wasn’t taken" : "Camera unavailable"}</strong><span>{cameraError}</span></div>{#if !stream && !openingCamera}<button type="button" class="text-button spectrum-ActionButton spectrum-ActionButton--sizeS spectrum-ActionButton--quiet" on:click={() => openCamera()} disabled={!editable || busy}>Try again</button>{/if}</div>
+            <div class="notice error-notice" role="alert">
+              <Icon name="alert" size={18} />
+              <div>
+                <strong>{stream ? "Photo wasn’t taken" : "Camera unavailable"}</strong>
+                <span>{cameraError}</span>
+              </div>
+              {#if !stream && !openingCamera}
+                <button
+                  type="button"
+                  class="text-button spectrum-ActionButton spectrum-ActionButton--sizeS spectrum-ActionButton--quiet"
+                  on:click={() => openCamera()}
+                  disabled={!editable || busy}
+                >
+                  Try again
+                </button>
+              {/if}
+            </div>
           {/if}
           {#if uploading}
-            <div class="upload-progress" role="status" aria-live="polite"><span class="spinner"></span><div><strong>Uploading {pendingFiles.length === 1 ? "photo" : `${pendingFiles.length} photos`}…</strong><span>Keep the form open until the upload finishes.</span></div><button type="button" class="text-button spectrum-ActionButton spectrum-ActionButton--sizeS spectrum-ActionButton--quiet" on:click={() => cancelUpload()}>Cancel</button></div>
+            <div class="upload-progress" role="status" aria-live="polite">
+              <span class="spinner"></span>
+              <div>
+                <strong>
+                  Uploading {pendingUpload.files.length === 1
+                    ? "photo"
+                    : `${pendingUpload.files.length} photos`}…
+                </strong>
+                <span>Keep the form open until the upload finishes.</span>
+              </div>
+              <button
+                type="button"
+                bind:this={uploadActionEl}
+                class="text-button spectrum-ActionButton spectrum-ActionButton--sizeS spectrum-ActionButton--quiet"
+                on:click={() => cancelUpload()}
+              >
+                Cancel
+              </button>
+            </div>
           {:else if uploadError}
-            <div class="notice error-notice" role="alert"><Icon name="alert" size={18} /><div><strong>Photo wasn’t added</strong><span>{uploadError}</span></div>{#if pendingFiles.length}<button type="button" class="text-button spectrum-ActionButton spectrum-ActionButton--sizeS spectrum-ActionButton--quiet" on:click={retryUpload} disabled={!editable || busy}>Retry</button>{/if}<button type="button" class="icon-button spectrum-ActionButton spectrum-ActionButton--sizeM spectrum-ActionButton--quiet" aria-label="Dismiss upload error" on:click={() => { uploadError = null; pendingFiles = [] }}><Icon name="x" size={16} /></button></div>
+            <div class="notice error-notice" role="alert">
+              <Icon name="alert" size={18} />
+              <div>
+                <strong>Photo wasn’t added</strong>
+                <span>{uploadError}</span>
+              </div>
+              {#if pendingUpload}
+                <button
+                  type="button"
+                  bind:this={uploadActionEl}
+                  class="text-button spectrum-ActionButton spectrum-ActionButton--sizeS spectrum-ActionButton--quiet"
+                  on:click={retryUpload}
+                  disabled={!editable || busy}
+                >
+                  Retry
+                </button>
+              {/if}
+              <button
+                type="button"
+                class="icon-button spectrum-ActionButton spectrum-ActionButton--sizeM spectrum-ActionButton--quiet"
+                aria-label="Dismiss upload error"
+                on:click={() => cancelUpload(false)}
+              >
+                <Icon name="x" size={16} />
+              </button>
+            </div>
           {/if}
-          <div class="status-announcement" class:visible={!!statusMessage} role="status" aria-live="polite">{#if statusMessage}<Icon name="check" size={15} /><span>{statusMessage}</span>{/if}</div>
+          <div class="status-announcement" class:visible={!!statusMessage} role="status" aria-live="polite">
+            {#if statusMessage}
+              <Icon name="check" size={15} />
+              <span>{statusMessage}</span>
+            {/if}
+          </div>
 
-          {#if photos.length}
-            <div class="attachment-section"><Attachments attachments={fieldValue} disabled={disabled || busy || inBuilder} readonly={readOnly} on:remove={handleRemoveAttachment} /></div>
-          {/if}
-          <input bind:this={fileInputEl} type="file" accept="image/*" multiple={isArrayAttachmentField()} on:change={handleFileChange} class="file-input" tabindex="-1" aria-label="Choose image files" />
+          {#key fieldRevision}
+            {#if photos.length}
+              <div class="attachment-section">
+                <Attachments
+                  entries={photos}
+                  disabled={disabled || busy || inBuilder}
+                  readonly={readOnly}
+                  on:remove={handleRemoveAttachment}
+                />
+              </div>
+            {/if}
+            <input
+              bind:this={fileInputEl}
+              type="file"
+              accept="image/*"
+              {multiple}
+              on:change={handleFileChange}
+              class="file-input"
+              tabindex="-1"
+              aria-label="Choose image files"
+            />
+          {/key}
         </div>
         {#if fieldState?.error}
-          <div class="field-error" id={fieldErrorId} role="alert"><Icon name="alert" size={15} /><span>{fieldState.error}</span></div>
+          <div class="field-error" id={fieldErrorId} role="alert">
+            <Icon name="alert" size={15} />
+            <span>{fieldState.error}</span>
+          </div>
         {/if}
       {/if}
     </div>

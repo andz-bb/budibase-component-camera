@@ -1,7 +1,7 @@
 const DEFAULT_TIMEOUT_MS = 2500
 
 const abortError = () => {
-  const error = new Error("Photo capture canceled.")
+  const error = new Error("Camera operation cancelled.")
   error.name = "AbortError"
   return error
 }
@@ -39,6 +39,43 @@ export const enumerateVideoInputs = async () => {
     return []
   }
 }
+
+export const requestCameraStream = async ({ deviceId, facingMode, signal }) => {
+  throwIfAborted(signal)
+  const video = { width: { ideal: 1920 }, height: { ideal: 1080 } }
+  if (deviceId) video.deviceId = { exact: deviceId }
+  else video.facingMode = { ideal: facingMode }
+
+  try {
+    return await navigator.mediaDevices.getUserMedia({ video, audio: false })
+  } catch (error) {
+    throwIfAborted(signal)
+    if (error?.name !== "OverconstrainedError") throw error
+    return navigator.mediaDevices.getUserMedia({ video: true, audio: false })
+  }
+}
+
+export const playVideo = (video, signal, timeoutMs = 10000) =>
+  new Promise((resolve, reject) => {
+    throwIfAborted(signal)
+    const finish = error => {
+      clearTimeout(timer)
+      signal?.removeEventListener("abort", onAbort)
+      if (error) reject(error)
+      else resolve()
+    }
+    const onAbort = () => finish(abortError())
+    const timer = setTimeout(
+      () => finish(new Error("The camera took too long to start. Please try again.")),
+      getTimeout(timeoutMs)
+    )
+    signal?.addEventListener("abort", onAbort, { once: true })
+    try {
+      Promise.resolve(video.play()).then(() => finish(), finish)
+    } catch (error) {
+      finish(error)
+    }
+  })
 
 export const getCameraErrorMessage = error => {
   const name = error?.name

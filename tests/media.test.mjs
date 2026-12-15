@@ -9,6 +9,8 @@ const {
   captureVideoFrame,
   enumerateVideoInputs,
   getCameraErrorMessage,
+  playVideo,
+  requestCameraStream,
   stopMediaStream,
   waitForVideoReady,
 } = await import(`data:text/javascript;base64,${Buffer.from(source).toString("base64")}`)
@@ -97,6 +99,28 @@ test("stopping a stream releases every track even if one track fails", () => {
   ] })
   assert.deepEqual(stopped, ["video", "audio"])
   assert.doesNotThrow(() => stopMediaStream(null))
+})
+
+test("an unavailable preferred camera falls back to video only", async t => {
+  const requests = []
+  const stream = {}
+  const getUserMedia = async constraints => {
+    requests.push(constraints)
+    if (requests.length === 1) throw Object.assign(new Error(), { name: "OverconstrainedError" })
+    return stream
+  }
+  setGlobal(t, "navigator", { mediaDevices: { getUserMedia } })
+  assert.equal(await requestCameraStream({ deviceId: "rear" }), stream)
+  assert.deepEqual(requests[0].video.deviceId, { exact: "rear" })
+  assert.equal(requests[0].audio, false)
+  assert.deepEqual(requests[1], { video: true, audio: false })
+})
+
+test("stalled playback times out and detaches its abort handler", async () => {
+  const { signal } = new AbortController()
+  const video = { play: () => new Promise(() => {}) }
+  await assert.rejects(playVideo(video, signal, 10), /too long to start/)
+  assert.equal(getEventListeners(signal, "abort").length, 0)
 })
 
 test("readiness events do not fork polling and successful readiness cleans everything", async t => {

@@ -2,14 +2,13 @@
   import { createEventDispatcher, tick } from "svelte"
   import Icon from "./Icon.svelte"
   import {
-    attachmentEntries,
     attachmentName as fileName,
-    attachmentUrl as safeUrl,
+    attachmentUrl,
     attachmentSize as sizeLabel,
     isImageAttachment as isImage,
   } from "./utils/attachments.js"
 
-  export let attachments = []
+  export let entries = []
   export let disabled = false
   export let readonly = false
 
@@ -17,9 +16,8 @@
   let dialog
   let selected = null
   let failedImages = new Set()
-  $: entries = attachmentEntries(attachments)
-  $: normalised = entries.map(entry => entry.file)
-  $: selectedFile = selected == null ? null : normalised[selected]
+  $: selectedFile = selected == null ? null : entries[selected]?.file
+  $: selectedUrl = attachmentUrl(selectedFile)
   $: if (selected != null && !selectedFile) closePreview()
 
   const imageFailed = event => {
@@ -36,9 +34,13 @@
     dialog?.close()
     selected = null
   }
+  const handleClose = () => {
+    // The native close event can arrive after another preview has opened.
+    if (!dialog?.open) selected = null
+  }
   const navigate = direction => {
-    if (selected == null || normalised.length < 2) return
-    selected = (selected + direction + normalised.length) % normalised.length
+    if (selected == null || entries.length < 2) return
+    selected = (selected + direction + entries.length) % entries.length
   }
   const handleKeydown = event => {
     // Let the native modal dismiss itself without closing the camera behind it.
@@ -54,27 +56,50 @@
   }
 </script>
 
-{#if normalised.length}
+{#if entries.length}
   <section class="gallery" aria-label="Attached files">
     <div class="gallery-heading">
       <span>Attachments</span>
       <span class="gallery-hint">Select to preview</span>
     </div>
     <div class="captures">
-      {#each normalised as file, index}
+      {#each entries as { file, index: sourceIndex }, index}
+        {@const url = attachmentUrl(file)}
+        {@const name = fileName(file, index)}
+        {@const image = isImage(file)}
         <article class="capture">
-          <button type="button" class="thumb" on:click={() => openPreview(index)} aria-label={`Preview ${fileName(file, index)}`}>
-            {#if safeUrl(file) && isImage(file) && !failedImages.has(safeUrl(file))}
-              <img loading="lazy" decoding="async" src={safeUrl(file)} alt="" on:error={imageFailed} />
+          <button
+            type="button"
+            class="thumb"
+            on:click={() => openPreview(index)}
+            aria-label={`Preview ${name}`}
+          >
+            {#if url && image && !failedImages.has(url)}
+              <img loading="lazy" decoding="async" src={url} alt="" on:error={imageFailed} />
               <span class="preview-hint"><Icon name="zoom-in" size={18} /></span>
             {:else}
-              <span class="file-fallback"><Icon name={isImage(file) ? "image" : "file"} size={28} /><span>{isImage(file) ? "Image preview" : "Attachment"}</span></span>
+              <span class="file-fallback">
+                <Icon name={image ? "image" : "file"} size={28} />
+                <span>{image ? "Image preview" : "Attachment"}</span>
+              </span>
             {/if}
           </button>
           <div class="file-details">
-            <div class="file-copy"><span class="file-name" title={fileName(file, index)}>{fileName(file, index)}</span><span class="file-size">{sizeLabel(file)}</span></div>
+            <div class="file-copy">
+              <span class="file-name" title={name}>{name}</span>
+              <span class="file-size">{sizeLabel(file)}</span>
+            </div>
             {#if !readonly}
-              <button type="button" class="spectrum-ActionButton spectrum-ActionButton--sizeM spectrum-ActionButton--quiet remove" disabled={disabled} on:click={() => dispatch("remove", { index: entries[index].index, file })} aria-label={`Remove ${fileName(file, index)}`} title="Remove from this form"><Icon name="trash" size={17} /></button>
+              <button
+                type="button"
+                class="spectrum-ActionButton spectrum-ActionButton--sizeM spectrum-ActionButton--quiet remove"
+                {disabled}
+                on:click={() => dispatch("remove", { index: sourceIndex, file })}
+                aria-label={`Remove ${name}`}
+                title="Remove from this form"
+              >
+                <Icon name="trash" size={17} />
+              </button>
             {/if}
           </div>
         </article>
@@ -84,25 +109,77 @@
 {/if}
 
 <!-- Native dialog provides focus containment, Escape dismissal, and focus restoration. -->
-<dialog class="lightbox" bind:this={dialog} on:close={() => selected = null} on:keydown={handleKeydown} aria-label="Attachment preview">
+<dialog
+  class="lightbox"
+  bind:this={dialog}
+  on:close={handleClose}
+  on:keydown={handleKeydown}
+  aria-label="Attachment preview"
+>
   {#if selectedFile}
     <div class="lightbox-header">
-      <div class="lightbox-copy" aria-live="polite"><strong>{fileName(selectedFile, selected)}</strong><span>{selected + 1} of {normalised.length} · {sizeLabel(selectedFile)}</span></div>
-      <button type="button" class="spectrum-ActionButton spectrum-ActionButton--sizeM lightbox-button" on:click={closePreview} aria-label="Close preview" title="Close preview"><Icon name="x" /></button>
+      <div class="lightbox-copy" aria-live="polite">
+        <strong>{fileName(selectedFile, selected)}</strong>
+        <span>{selected + 1} of {entries.length} · {sizeLabel(selectedFile)}</span>
+      </div>
+      <button
+        type="button"
+        class="spectrum-ActionButton spectrum-ActionButton--sizeM lightbox-button"
+        on:click={closePreview}
+        aria-label="Close preview"
+        title="Close preview"
+      >
+        <Icon name="x" />
+      </button>
     </div>
     <div class="lightbox-image">
-      {#if safeUrl(selectedFile) && isImage(selectedFile) && !failedImages.has(safeUrl(selectedFile))}
-        <img src={safeUrl(selectedFile)} alt={fileName(selectedFile, selected)} on:error={imageFailed} />
+      {#if selectedUrl && isImage(selectedFile) && !failedImages.has(selectedUrl)}
+        <img src={selectedUrl} alt={fileName(selectedFile, selected)} on:error={imageFailed} />
       {:else}
-        <div class="unavailable"><Icon name={isImage(selectedFile) ? "image" : "file"} size={40} /><strong>Preview unavailable</strong><span>{safeUrl(selectedFile) ? "Open the original to view this attachment." : "This attachment no longer has a usable link."}</span></div>
+        <div class="unavailable">
+          <Icon name={isImage(selectedFile) ? "image" : "file"} size={40} />
+          <strong>Preview unavailable</strong>
+          <span>
+            {selectedUrl
+              ? "Open the original to view this attachment."
+              : "This attachment no longer has a usable link."}
+          </span>
+        </div>
       {/if}
     </div>
     <div class="lightbox-footer">
       <div class="navigation">
-        <button type="button" class="spectrum-ActionButton spectrum-ActionButton--sizeM lightbox-button" disabled={normalised.length < 2} on:click={() => navigate(-1)} aria-label="Previous attachment" title="Previous attachment"><Icon name="chevron-left" /></button>
-        <button type="button" class="spectrum-ActionButton spectrum-ActionButton--sizeM lightbox-button" disabled={normalised.length < 2} on:click={() => navigate(1)} aria-label="Next attachment" title="Next attachment"><Icon name="chevron-right" /></button>
+        <button
+          type="button"
+          class="spectrum-ActionButton spectrum-ActionButton--sizeM lightbox-button"
+          disabled={entries.length < 2}
+          on:click={() => navigate(-1)}
+          aria-label="Previous attachment"
+          title="Previous attachment"
+        >
+          <Icon name="chevron-left" />
+        </button>
+        <button
+          type="button"
+          class="spectrum-ActionButton spectrum-ActionButton--sizeM lightbox-button"
+          disabled={entries.length < 2}
+          on:click={() => navigate(1)}
+          aria-label="Next attachment"
+          title="Next attachment"
+        >
+          <Icon name="chevron-right" />
+        </button>
       </div>
-      {#if safeUrl(selectedFile)}<a class="spectrum-Link original-link" href={safeUrl(selectedFile)} target="_blank" rel="noopener noreferrer">Open original <Icon name="external" size={16} /></a>{/if}
+      {#if selectedUrl}
+        <a
+          class="spectrum-Link original-link"
+          href={selectedUrl}
+          target="_blank"
+          rel="noopener noreferrer"
+        >
+          Open original <Icon name="external" size={16} />
+        </a>
+      {/if}
     </div>
   {/if}
 </dialog>
