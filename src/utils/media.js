@@ -66,7 +66,7 @@ export const playVideo = (video, signal, timeoutMs = 10000) =>
     }
     const onAbort = () => finish(abortError())
     const timer = setTimeout(
-      () => finish(new Error("The camera took too long to start. Please try again.")),
+      () => finish(new Error("Camera start timed out.")),
       getTimeout(timeoutMs)
     )
     signal?.addEventListener("abort", onAbort, { once: true })
@@ -80,25 +80,25 @@ export const playVideo = (video, signal, timeoutMs = 10000) =>
 export const getCameraErrorMessage = error => {
   const name = error?.name
   if (name === "NotAllowedError" || name === "PermissionDeniedError") {
-    return "Camera permission denied. Allow camera access in your browser settings, then try again."
+    return "Allow camera access in your browser settings."
   }
   if (name === "SecurityError") {
-    return "Camera access is blocked. Open the app over HTTPS and check your browser permissions."
+    return "Camera blocked. Check HTTPS and camera permissions."
   }
   if (name === "NotFoundError" || name === "DevicesNotFoundError") {
-    return "No camera found. Connect a camera or choose an image from your device."
+    return "No camera found."
   }
   if (name === "NotReadableError" || name === "TrackStartError") {
-    return "The camera is unavailable. Close other apps using it, then try again."
+    return "Close other apps using the camera."
   }
   if (name === "OverconstrainedError" || name === "ConstraintNotSatisfiedError") {
-    return "Unable to start that camera. Try switching cameras."
+    return "Selected camera unavailable."
   }
   if (name === "AbortError") {
-    return "Camera access was interrupted. Try opening the camera again."
+    return "Camera access interrupted."
   }
   const message = typeof error?.message === "string" ? error.message.trim() : ""
-  return message || "Unable to access the camera. Try again or choose an image from your device."
+  return message || "Camera unavailable."
 }
 
 export const waitForVideoReady = (

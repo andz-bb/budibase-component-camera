@@ -124,6 +124,7 @@ const fixture = async (t, options = {}) => {
       API: { uploadAttachment: (...args) => { uploads.push(args); return options.upload?.(...args) ?? Promise.resolve([]) } },
     }],
     ["component", writable({ styles: {} })],
+    ["field-group", { labelPosition: options.labelPosition || "above" }],
     ["form", { formApi, dataSource: options.dataSource || { type: "table", tableId: "test-table" } }],
     ["form-step", formStep],
   ])
@@ -139,7 +140,7 @@ const fixture = async (t, options = {}) => {
       removeEventListener() {},
     },
   })
-  const component = mount(Component, { target, context })
+  const component = mount(Component, { target, context, props: options.props })
   await settle()
   let disposed = false
   const dispose = async () => {
@@ -174,7 +175,7 @@ test("synchronous initial field registration immediately enables camera and pick
   assert.equal(app.registrations.length, 1)
   assert.deepEqual(app.registrations[0].args, ["photos", "attachment", [], false, false, undefined, 1])
   assert.equal(app.button("Open camera").disabled, false)
-  assert.equal(app.button("Choose images").disabled, false)
+  assert.equal(app.button("Upload").disabled, false)
   assert.equal(app.mediaRequests.length, 0, "Mount must not request the camera")
   app.registrations[0].update({ error: "Please add a photo" })
   await settle()
@@ -195,7 +196,7 @@ test("a picker opened before a reset or rebind cannot upload into the new field"
   const photo = { name: "room.jpg", url: "/room.jpg" }
   const app = await fixture(t, { upload: async () => [photo] })
   for (const change of [() => app.registrations[0].reset(), () => app.component.changeField("other")]) {
-    await app.click("Choose images")
+    await app.click("Upload")
     const original = app.target.querySelector("input[type=file]")
     change()
     await settle()
@@ -320,8 +321,8 @@ test("permission failure is recoverable and a live camera stops on close", async
     },
   })
   await app.click("Open camera")
-  assert.match(app.target.textContent, /Camera permission denied/)
-  await app.click("Try again")
+  assert.match(app.target.textContent, /Allow camera access/)
+  await app.click("Open camera")
   assert(app.target.querySelector("video"), app.target.textContent)
   assert.equal(app.target.querySelector("video").srcObject, stream)
   assert.equal(app.button("Take photo").disabled, false)
@@ -375,14 +376,14 @@ test("failed uploads retain the selected files for retry and append to existing 
     upload: async () => { if (++attempts === 1) throw new Error("Offline"); return [added] },
   })
   await app.choose()
-  assert.match(app.target.textContent, /couldn't upload your photo/)
+  assert.match(app.target.textContent, /Upload failed/)
   assert.equal(document.activeElement?.textContent.trim(), "Retry")
   assert.deepEqual(app.registrations[0].values, [])
   await app.click("Retry")
   assert.equal(app.uploads[0][0], "test-view")
   assert.equal(app.uploads[0][1].get("file"), app.uploads[1][1].get("file"), "Retry must use the retained file")
   assert.deepEqual(app.registrations[0].values, [[existing, added]])
-  assert.equal(document.activeElement?.textContent.trim(), "Choose images")
+  assert.equal(document.activeElement?.textContent.trim(), "Upload")
 })
 
 test("a pending upload offers keyboard cancellation without stealing focus on completion", async t => {
@@ -390,7 +391,7 @@ test("a pending upload offers keyboard cancellation without stealing focus on co
   const app = await fixture(t, { upload: () => pending.promise })
   const otherField = document.createElement("input")
   app.target.appendChild(otherField)
-  app.button("Choose images").focus()
+  app.button("Upload").focus()
   await app.choose()
   assert.equal(document.activeElement?.textContent.trim(), "Cancel")
   otherField.focus()
@@ -421,7 +422,9 @@ test("making a live field read-only releases the camera and prevents new uploads
   app.registrations[0].update({ readonly: true })
   await settle()
   assert.equal(stream.track.stops, 1)
-  assert.match(app.target.textContent, /read-only/)
+  assert.match(app.target.textContent, /No photos/)
+  assert.equal(app.button("Open camera"), undefined)
+  assert.equal(app.button("Upload"), undefined)
   await app.choose()
   assert.equal(app.uploads.length, 0)
 })
@@ -478,7 +481,7 @@ test("switching camera releases the old device and only responds to the current 
   assert.equal(app.target.querySelector("video").srcObject, second)
   second.track.dispatchEvent(new window.Event("ended"))
   await settle()
-  assert.match(app.target.textContent, /camera disconnected/)
+  assert.match(app.target.textContent, /Camera disconnected/)
   assert.equal(app.target.querySelector("video"), null)
   assert.equal(second.track.stops, 1)
 })
@@ -523,7 +526,8 @@ test("disabling a field during upload prevents its result from modifying the for
   upload.resolve([{ name: "room.jpg", url: "https://camera.test/room.jpg" }])
   await settle()
   assert.deepEqual(app.registrations[0].values, [])
-  assert.match(app.target.textContent, /currently disabled/)
+  assert.equal(app.button("Open camera").disabled, true)
+  assert.equal(app.button("Upload").disabled, true)
   app.registrations[0].update({ disabled: false })
   await settle()
   assert.equal(app.button("Open camera").disabled, false)
@@ -532,13 +536,13 @@ test("disabling a field during upload prevents its result from modifying the for
 test("the builder never requests camera access or accepts file uploads", async t => {
   const app = await fixture(t, { inBuilder: true })
   assert.equal(app.button("Open camera").disabled, true)
-  assert.equal(app.button("Choose images").disabled, true)
+  assert.equal(app.button("Upload").disabled, true)
   await app.choose()
   assert.equal(app.uploads.length, 0)
   assert.equal(app.mediaRequests.length, 0)
 })
 
-test("capture releases the camera and waits for review before uploading and updating the form", async t => {
+const takePhoto = async (t, app) => {
   const canvasPrototype = window.HTMLCanvasElement.prototype
   const originalGetContext = canvasPrototype.getContext
   const originalToBlob = canvasPrototype.toBlob
@@ -548,16 +552,20 @@ test("capture releases the camera and waits for review before uploading and upda
     canvasPrototype.getContext = originalGetContext
     canvasPrototype.toBlob = originalToBlob
   })
-  const stream = mediaStream()
-  const upload = deferred()
-  const attachment = { name: "captured.jpg", url: "https://camera.test/captured.jpg" }
-  const app = await fixture(t, { getUserMedia: async () => stream, upload: () => upload.promise })
   await app.click("Open camera")
   const video = app.target.querySelector("video")
   for (const [key, value] of Object.entries({ readyState: 2, videoWidth: 1280, videoHeight: 720 })) {
     Object.defineProperty(video, key, { configurable: true, value })
   }
   await app.click("Take photo")
+}
+
+test("capture releases the camera and waits for review before uploading and updating the form", async t => {
+  const stream = mediaStream()
+  const upload = deferred()
+  const attachment = { name: "captured.jpg", url: "https://camera.test/captured.jpg" }
+  const app = await fixture(t, { getUserMedia: async () => stream, upload: () => upload.promise })
+  await takePhoto(t, app)
   assert.equal(stream.track.stops, 1)
   assert.equal(app.target.querySelector("video"), null)
   assert.match(app.target.querySelector("img.media").src, /^blob:/)
@@ -577,6 +585,26 @@ test("capture releases the camera and waits for review before uploading and upda
   assert.deepEqual(app.registrations[0].values, [[attachment]])
   assert.equal(app.target.querySelector("img.media"), null)
   assert.equal(app.button("Open camera").disabled, false)
+  assert.equal(document.activeElement, app.button("Open camera"))
+})
+
+test("a failed capture upload replaces Use photo with one retry for the same file", async t => {
+  const attachment = { name: "captured.jpg", url: "/captured.jpg" }
+  let attempts = 0
+  const app = await fixture(t, {
+    upload: async () => {
+      if (++attempts === 1) throw new Error("Offline")
+      return [attachment]
+    },
+  })
+  await takePhoto(t, app)
+  await app.click("Use photo")
+  assert.equal(app.button("Use photo"), undefined)
+  assert.equal([...app.target.querySelectorAll("button")].filter(b => b.textContent.trim() === "Retry").length, 1)
+  assert.equal(document.activeElement, app.button("Retry"))
+  await app.click("Retry")
+  assert.equal(app.uploads[0][1].get("file"), app.uploads[1][1].get("file"))
+  assert.deepEqual(app.registrations[0].values, [[attachment]])
   assert.equal(document.activeElement, app.button("Open camera"))
 })
 
@@ -620,7 +648,9 @@ test("field, gallery and preview inherit contrasting host theme colors and fonts
       assert.equal(style.color, theme.text, `${selector} should follow the host text color`)
       assert.equal(style.fontFamily, getComputedStyle(app.target).fontFamily, `${selector} should follow the host font`)
     }
-    assert.equal(getComputedStyle(app.target.querySelector(".camera-field")).backgroundColor, theme.surface)
+    const field = getComputedStyle(app.target.querySelector(".camera-field"))
+    assert.ok(["", "transparent", "rgba(0, 0, 0, 0)"].includes(field.backgroundColor))
+    assert.equal(getComputedStyle(app.button("Open camera")).fontFamily, field.fontFamily)
     assert.equal(getComputedStyle(app.target.querySelector(".lightbox")).backgroundColor, theme.surface)
     await app.dispose()
   }
@@ -684,34 +714,16 @@ test("resetting during camera permission releases the eventual camera stream", a
 })
 
 test("resetting a form discards the captured review and revokes its object URL", async t => {
-  const canvasPrototype = window.HTMLCanvasElement.prototype
-  const originalGetContext = canvasPrototype.getContext
-  const originalToBlob = canvasPrototype.toBlob
-  const originalRevokeObjectURL = URL.revokeObjectURL
-  const revoked = []
-  canvasPrototype.getContext = () => ({ drawImage() {}, translate() {}, scale() {} })
-  canvasPrototype.toBlob = callback => queueMicrotask(() => callback(new Blob(["jpeg"], { type: "image/jpeg" })))
-  URL.revokeObjectURL = value => { revoked.push(value); originalRevokeObjectURL(value) }
-  t.after(() => {
-    canvasPrototype.getContext = originalGetContext
-    canvasPrototype.toBlob = originalToBlob
-    URL.revokeObjectURL = originalRevokeObjectURL
-  })
-  const stream = mediaStream()
-  const app = await fixture(t, { getUserMedia: async () => stream })
-  await app.click("Open camera")
-  const video = app.target.querySelector("video")
-  for (const [key, value] of Object.entries({ readyState: 2, videoWidth: 1280, videoHeight: 720 })) {
-    Object.defineProperty(video, key, { configurable: true, value })
-  }
-  await app.click("Take photo")
+  const revoke = t.mock.method(URL, "revokeObjectURL")
+  const app = await fixture(t)
+  await takePhoto(t, app)
   const previewUrl = app.target.querySelector("img.media").src
   app.registrations[0].reset()
   await settle()
   assert.equal(app.target.querySelector("img.media"), null)
   assert.equal(app.button("Use photo"), undefined)
   assert.equal(app.button("Open camera").disabled, false)
-  assert.deepEqual(revoked, [previewUrl])
+  assert.deepEqual(revoke.mock.calls.map(call => call.arguments), [[previewUrl]])
   assert.equal(app.uploads.length, 0)
   assert.deepEqual(app.registrations[0].values, [])
 })
@@ -764,4 +776,49 @@ test("a reset triggered by another subscriber during our write wins over the upl
   assert.equal(app.target.querySelector(".gallery"), null, "The component must keep the newer reset value")
   assert.doesNotMatch(app.target.textContent, /Photo added/)
   assert.equal(app.button("Open camera").disabled, false)
+})
+
+test("the empty field uses the app label and native actions without extra instructions", async t => {
+  const app = await fixture(t, { props: { label: "Site visit", span: 3, compact: true, previewHeight: "240" } })
+  assert.equal(app.target.textContent.trim().replace(/\s+/g, " "), "Site visit Open camera Upload")
+  const field = app.target.querySelector(".camera-field")
+  assert.equal(field.getAttribute("aria-label"), "Site visit")
+  assert.equal(field.style.getPropertyValue("--camera-preview-height"), "240px")
+  assert(field.closest(".spectrum-Form-item.span-3"))
+  for (const name of ["Open camera", "Upload"]) {
+    const button = app.button(name)
+    assert(button.matches(".spectrum-Button.spectrum-Button--sizeS"))
+    assert.equal(button.type, "button")
+  }
+  assert(app.button("Open camera").matches(".spectrum-Button--cta"))
+  assert(app.button("Upload").matches(".spectrum-Button--secondary"))
+})
+
+test("an unlabelled camera stays in the field column beside other form labels", async t => {
+  const app = await fixture(t, { props: { label: "" }, labelPosition: "left" })
+  const label = app.target.querySelector(".spectrum-Form-itemLabel")
+  assert.equal(label.getAttribute("aria-hidden"), "true")
+  assert(label.nextElementSibling.classList.contains("spectrum-Form-itemField"))
+  assert.equal(app.target.textContent.trim().replace(/\s+/g, " "), "Open camera Upload")
+})
+
+test("the gallery keeps file details in the preview and hides editing in read-only forms", async t => {
+  const photo = { name: "front.jpg", url: "/front.jpg", size: 2048 }
+  const app = await fixture(t, { fieldState: { readonly: true, value: [photo] } })
+  assert.equal(app.target.textContent.trim(), "Inspection photos")
+  assert.equal(app.button("Remove front.jpg"), undefined)
+  assert.equal(app.button("Open camera"), undefined)
+  await app.click("Preview front.jpg")
+  assert.match(app.target.textContent, /front.jpg/)
+  assert.match(app.target.textContent, /2 KB/)
+  assert(app.target.querySelector("dialog a.spectrum-Link--secondary"))
+  assert.equal(app.button("Next attachment"), undefined)
+  await app.click("Close preview")
+  app.registrations[0].update({ readonly: false })
+  await settle()
+  await app.click("Remove front.jpg")
+  const announcement = app.target.querySelector('[role="status"]')
+  assert.equal(announcement.textContent, "Photo removed.")
+  assert.equal(getComputedStyle(announcement).position, "absolute")
+  assert.equal(app.target.querySelector(".gallery"), null)
 })

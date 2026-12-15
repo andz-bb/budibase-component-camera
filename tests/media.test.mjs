@@ -119,7 +119,7 @@ test("an unavailable preferred camera falls back to video only", async t => {
 test("stalled playback times out and detaches its abort handler", async () => {
   const { signal } = new AbortController()
   const video = { play: () => new Promise(() => {}) }
-  await assert.rejects(playVideo(video, signal, 10), /too long to start/)
+  await assert.rejects(playVideo(video, signal, 10), /timed out/)
   assert.equal(getEventListeners(signal, "abort").length, 0)
 })
 
@@ -290,13 +290,13 @@ test("canvas failures and empty fallback results become actionable capture error
   await assert.rejects(captureVideoFrame(new Video().ready()), /only available in a browser/)
 })
 
-test("permission and availability errors explain a useful recovery action", () => {
+test("permission and availability errors distinguish the cause", () => {
   assert.match(getCameraErrorMessage({ name: "NotAllowedError" }), /Allow camera access/)
   assert.match(getCameraErrorMessage({ name: "NotReadableError" }), /Close other apps/)
-  assert.match(getCameraErrorMessage({ name: "NotFoundError" }), /choose an image/)
+  assert.match(getCameraErrorMessage({ name: "NotFoundError" }), /No camera found/)
   assert.match(getCameraErrorMessage({ name: "SecurityError" }), /HTTPS/)
-  assert.match(getCameraErrorMessage({ name: "OverconstrainedError" }), /switching cameras/)
-  assert.match(getCameraErrorMessage({ name: "AbortError" }), /opening the camera again/)
-  assert.match(getCameraErrorMessage({ message: "   " }), /Unable to access the camera/)
+  assert.match(getCameraErrorMessage({ name: "OverconstrainedError" }), /Selected camera unavailable/)
+  assert.match(getCameraErrorMessage({ name: "AbortError" }), /Camera access interrupted/)
+  assert.match(getCameraErrorMessage({ message: "   " }), /Camera unavailable/)
   assert.equal(getCameraErrorMessage({ message: "A useful browser error" }), "A useful browser error")
 })
