@@ -14,7 +14,7 @@
   } from "./utils/media.js"
 
   export let field
-  export let label
+  export let label = ""
   export let span = 6
   export let compact = false
   export let previewHeight = "360"

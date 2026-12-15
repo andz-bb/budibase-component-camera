@@ -10,7 +10,7 @@ Requires **Budibase 3.23.48 or later** with the Svelte 5 plugin runtime. Existin
 2. Add **Camera** to a form and select an **Attachment List** column under **Attachment field**.
 3. Preview or run the app. Camera access requires HTTPS or localhost, browser permission and, for embedded apps, permission from the parent page.
 
-Use **Label** and **Columns** to position the field. **Compact layout** reduces button size, spacing and thumbnail size. **Preview height (px)** limits the viewfinder height and defaults to 360.
+Leave **Label** blank to show just **Open camera** and **Upload**. **Columns** controls the field width. **Compact layout** reduces button size, spacing and thumbnail size. **Preview height (px)** limits the viewfinder height and defaults to 360.
 
 ## Attach photos
 
@@ -31,4 +31,4 @@ yarn build
 yarn verify:build
 ```
 
-Install `dist/camera-1.0.0.tar.gz` to [test in Budibase](docs/browser-qa.md). Use `yarn watch` during development. The plugin shares Budibase’s Svelte runtime, so check runtime compatibility before upgrading the pinned compiler.
+Install `dist/camera-1.1.0.tar.gz` to [test in Budibase](docs/browser-qa.md). Use `yarn watch` during development. The plugin shares Budibase’s Svelte runtime, so check runtime compatibility before upgrading the pinned compiler.

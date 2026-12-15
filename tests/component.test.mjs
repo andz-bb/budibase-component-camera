@@ -778,6 +778,12 @@ test("a reset triggered by another subscriber during our write wins over the upl
   assert.equal(app.button("Open camera").disabled, false)
 })
 
+test("the default field shows only Open camera and Upload", async t => {
+  const app = await fixture(t)
+  assert.equal(app.target.querySelector("label"), null)
+  assert.equal(app.target.textContent.trim().replace(/\s+/g, " "), "Open camera Upload")
+})
+
 test("the empty field uses the app label and native actions without extra instructions", async t => {
   const app = await fixture(t, { props: { label: "Site visit", span: 3, compact: true, previewHeight: "240" } })
   assert.equal(app.target.textContent.trim().replace(/\s+/g, " "), "Site visit Open camera Upload")
@@ -805,7 +811,7 @@ test("an unlabelled camera stays in the field column beside other form labels", 
 test("the gallery keeps file details in the preview and hides editing in read-only forms", async t => {
   const photo = { name: "front.jpg", url: "/front.jpg", size: 2048 }
   const app = await fixture(t, { fieldState: { readonly: true, value: [photo] } })
-  assert.equal(app.target.textContent.trim(), "Inspection photos")
+  assert.equal(app.target.textContent.trim(), "")
   assert.equal(app.button("Remove front.jpg"), undefined)
   assert.equal(app.button("Open camera"), undefined)
   await app.click("Preview front.jpg")

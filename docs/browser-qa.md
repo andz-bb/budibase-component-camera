@@ -1,4 +1,4 @@
-# Camera 1.0 browser checks
+# Camera 1.1 browser checks
 
 ## 15 December 2026 · component checks
 
